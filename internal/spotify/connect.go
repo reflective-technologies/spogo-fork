@@ -361,19 +361,46 @@ func (c *ConnectClient) PlaylistTracks(ctx context.Context, id string, limit, of
 		limit = 100
 	}
 
-	variables := map[string]any{
-		"uri":    "spotify:playlist:" + id,
-		"offset": offset,
-		"limit":  limit,
-	}
-
-	payload, err := c.graphQL(ctx, "fetchPlaylistContents", variables)
+	content, err := c.fetchPlaylistContents(ctx, id, offset, limit)
 	if err != nil {
 		return nil, 0, err
 	}
 
-	items, total := extractPlaylistTracksFromPayload(payload)
+	items, total := playlistTracksFromContent(content)
 	return items, total, nil
+}
+
+// fetchPlaylistContents returns data.playlistV2.content for one page. Pathfinder
+// answers a playlist this account cannot see (for example another account's
+// private playlist) with a typed result such as NotFound instead of an error,
+// which must not read as an empty playlist.
+func (c *ConnectClient) fetchPlaylistContents(ctx context.Context, playlistID string, offset, limit int) (map[string]any, error) {
+	payload, err := c.graphQL(ctx, "fetchPlaylistContents", map[string]any{
+		"uri":    "spotify:playlist:" + playlistID,
+		"offset": offset,
+		"limit":  limit,
+	})
+	if err != nil {
+		return nil, err
+	}
+	data, _ := payload["data"].(map[string]any)
+	playlistV2, _ := data["playlistV2"].(map[string]any)
+	content, _ := playlistV2["content"].(map[string]any)
+	if content != nil {
+		return content, nil
+	}
+	returned := "no playlist contents"
+	if typename, _ := playlistV2["__typename"].(string); typename != "" {
+		returned = typename
+		if message, _ := playlistV2["message"].(string); message != "" {
+			returned += ": " + message
+		}
+	}
+	return nil, fmt.Errorf(
+		"playlist %s is not readable by this Spotify account (Spotify returned %s); a private playlist is readable only by its owner and collaborators",
+		playlistID,
+		returned,
+	)
 }
 
 func (c *ConnectClient) CreatePlaylist(ctx context.Context, name string, public, collaborative bool) (Item, error) {
@@ -726,17 +753,13 @@ func (c *ConnectClient) playlistTrackUIDAtOffset(
 	playlistID string,
 	offset int,
 ) (string, int, error) {
-	payload, err := c.graphQL(ctx, "fetchPlaylistContents", map[string]any{
-		"uri":    "spotify:playlist:" + playlistID,
-		"offset": offset,
-		"limit":  1,
-	})
+	content, err := c.fetchPlaylistContents(ctx, playlistID, offset, 1)
 	if err != nil {
 		return "", 0, err
 	}
 
-	total := extractPlaylistTrackTotal(payload)
-	items := extractPlaylistItems(payload)
+	total := getInt(content, "totalCount")
+	items, _ := content["items"].([]any)
 	if len(items) == 0 {
 		return "", total, nil
 	}
@@ -788,18 +811,12 @@ func (c *ConnectClient) getPlaylistTrackUIDs(ctx context.Context, playlistID str
 	limit := 100
 
 	for {
-		variables := map[string]any{
-			"uri":    "spotify:playlist:" + playlistID,
-			"offset": offset,
-			"limit":  limit,
-		}
-
-		payload, err := c.graphQL(ctx, "fetchPlaylistContents", variables)
+		content, err := c.fetchPlaylistContents(ctx, playlistID, offset, limit)
 		if err != nil {
 			return nil, err
 		}
 
-		items := extractPlaylistItems(payload)
+		items, _ := content["items"].([]any)
 		if len(items) == 0 {
 			break
 		}
@@ -834,53 +851,7 @@ func (c *ConnectClient) getPlaylistTrackUIDs(ctx context.Context, playlistID str
 	return uids, nil
 }
 
-func extractPlaylistItems(payload map[string]any) []any {
-	data, _ := payload["data"].(map[string]any)
-	if data == nil {
-		return nil
-	}
-	playlistV2, _ := data["playlistV2"].(map[string]any)
-	if playlistV2 == nil {
-		return nil
-	}
-	content, _ := playlistV2["content"].(map[string]any)
-	if content == nil {
-		return nil
-	}
-	items, _ := content["items"].([]any)
-	return items
-}
-
-func extractPlaylistTrackTotal(payload map[string]any) int {
-	data, _ := payload["data"].(map[string]any)
-	if data == nil {
-		return 0
-	}
-	playlistV2, _ := data["playlistV2"].(map[string]any)
-	if playlistV2 == nil {
-		return 0
-	}
-	content, _ := playlistV2["content"].(map[string]any)
-	if content == nil {
-		return 0
-	}
-	return getInt(content, "totalCount")
-}
-
-func extractPlaylistTracksFromPayload(payload map[string]any) ([]Item, int) {
-	data, _ := payload["data"].(map[string]any)
-	if data == nil {
-		return nil, 0
-	}
-	playlistV2, _ := data["playlistV2"].(map[string]any)
-	if playlistV2 == nil {
-		return nil, 0
-	}
-	content, _ := playlistV2["content"].(map[string]any)
-	if content == nil {
-		return nil, 0
-	}
-
+func playlistTracksFromContent(content map[string]any) ([]Item, int) {
 	total := 0
 	if t, ok := content["totalCount"].(float64); ok {
 		total = int(t)

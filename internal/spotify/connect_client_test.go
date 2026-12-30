@@ -498,3 +498,73 @@ func TestConnectRecentlyPlayedNormalizesDateToRFC3339(t *testing.T) {
 		t.Fatalf("unexpected timestamp: %q", items[0].PlayedAt)
 	}
 }
+
+func playlistContentsClient(t *testing.T, playlistV2 map[string]any) *ConnectClient {
+	t.Helper()
+	transport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		var body struct {
+			OperationName string `json:"operationName"`
+		}
+		_ = json.NewDecoder(req.Body).Decode(&body)
+		if body.OperationName != "fetchPlaylistContents" {
+			t.Fatalf("unexpected operation %q", body.OperationName)
+		}
+		return jsonResponse(http.StatusOK, map[string]any{
+			"data": map[string]any{"playlistV2": playlistV2},
+		}), nil
+	})
+	client := newConnectClientForTests(transport)
+	client.hashes.hashes["fetchPlaylistContents"] = "hash"
+	return client
+}
+
+func TestConnectPlaylistContentsUnreadable(t *testing.T) {
+	cases := map[string]struct {
+		playlistV2 map[string]any
+		returned   string
+	}{
+		"typed not found": {
+			playlistV2: map[string]any{"__typename": "NotFound", "message": "Playlist not found"},
+			returned:   "Spotify returned NotFound: Playlist not found",
+		},
+		"missing content": {
+			playlistV2: map[string]any{},
+			returned:   "Spotify returned no playlist contents",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			client := playlistContentsClient(t, tc.playlistV2)
+			ctx := context.Background()
+			position := 0
+			errs := map[string]error{
+				"tracks": func() error { _, _, err := client.PlaylistTracks(ctx, "p1", 50, 0); return err }(),
+				"add":    client.AddTracks(ctx, "p1", []string{"spotify:track:t1"}, &position),
+				"remove": client.RemoveTracks(ctx, "p1", []string{"spotify:track:t1"}),
+			}
+			for op, err := range errs {
+				if err == nil {
+					t.Fatalf("%s: expected error", op)
+				}
+				if !strings.Contains(err.Error(), "playlist p1 is not readable by this Spotify account") ||
+					!strings.Contains(err.Error(), tc.returned) {
+					t.Fatalf("%s: unexpected error: %v", op, err)
+				}
+			}
+		})
+	}
+}
+
+func TestConnectPlaylistTracksEmptyPlaylist(t *testing.T) {
+	client := playlistContentsClient(t, map[string]any{
+		"__typename": "Playlist",
+		"content":    map[string]any{"totalCount": 0, "items": []any{}},
+	})
+	items, total, err := client.PlaylistTracks(context.Background(), "p1", 50, 0)
+	if err != nil {
+		t.Fatalf("playlist tracks: %v", err)
+	}
+	if total != 0 || len(items) != 0 {
+		t.Fatalf("unexpected result: total=%d items=%#v", total, items)
+	}
+}
